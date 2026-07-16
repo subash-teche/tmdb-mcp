@@ -7,6 +7,9 @@
   "scripts": {
     "dev": "tsx watch src/index.ts --sse",
     "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.test.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "test:coverage": "node --import tsx --test --experimental-test-coverage test/*.test.ts",
     "start": "node dist/index.js"
   },
   "dependencies": {

@@ -3,13 +3,11 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { fetchFromTMDB } from './tmdb-client.js';
+import { jsonResult, errorResult, parsePage, numberProp, stringProp } from './mcp-helpers.js';
 
 const app = express();
 app.use(express.json());
-
-// Load TMDB API Key from environment or fallback to user's developer key
-const TMDB_API_KEY = process.env.TMDB_API_KEY || '25bc00107840f44965441428e8644833';
-const BASE_URL = 'https://api.themoviedb.org/3';
 
 // Map to track active client sessions
 const transports = new Map<string, SSEServerTransport>();
@@ -24,29 +22,6 @@ const server = new Server({
   }
 });
 
-// Helper function to fetch from TMDB API
-async function fetchFromTMDB(endpoint: string, params: Record<string, string | number> = {}) {
-  const url = new URL(`${BASE_URL}${endpoint}`);
-  url.searchParams.append('api_key', TMDB_API_KEY);
-  for (const [key, val] of Object.entries(params)) {
-    if (val !== undefined && val !== null) {
-      url.searchParams.append(key, String(val));
-    }
-  }
-
-  const res = await fetch(url.toString(), {
-    headers: {
-      'Accept': 'application/json'
-    }
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`TMDB API HTTP error ${res.status}: ${errText || res.statusText}`);
-  }
-  return res.json();
-}
-
 // 1. Declare tools capability
 server.setRequestHandler(ListToolsRequestSchema, async () => {
   return {
@@ -57,8 +32,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
-            query: { type: "string", description: "Title or search keyword (e.g. 'Inception')" },
-            page: { type: "number", description: "The results page to retrieve (optional, default 1)" }
+            query: stringProp("Title or search keyword (e.g. 'Inception')"),
+            page: numberProp("The results page to retrieve (optional, default 1)")
           },
           required: ["query"]
         }
@@ -69,7 +44,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
-            movie_id: { type: "number", description: "The TMDB movie ID (e.g. 27205 for Inception)" }
+            movie_id: numberProp("The TMDB movie ID (e.g. 27205 for Inception)")
           },
           required: ["movie_id"]
         }
@@ -80,8 +55,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
-            movie_id: { type: "number", description: "The TMDB movie ID" },
-            page: { type: "number", description: "The results page to retrieve (optional)" }
+            movie_id: numberProp("The TMDB movie ID"),
+            page: numberProp("The results page to retrieve (optional)")
           },
           required: ["movie_id"]
         }
@@ -92,7 +67,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
-            time_window: { type: "string", enum: ["day", "week"], description: "Time window for trending list (optional, default: day)" }
+            time_window: { ...stringProp("Time window for trending list (optional, default: day)"), enum: ["day", "week"] }
           }
         }
       },
@@ -102,7 +77,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         inputSchema: {
           type: "object",
           properties: {
-            list_id: { type: "string", description: "The TMDB list ID (can be numeric or alphanumeric)" }
+            list_id: stringProp("The TMDB list ID (can be numeric or alphanumeric)")
           },
           required: ["list_id"]
         }
@@ -120,54 +95,41 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   try {
     if (name === "search_movies") {
       const query = String(args.query);
-      const page = args.page ? Number(args.page) : 1;
+      const page = parsePage(args.page);
       const data = await fetchFromTMDB('/search/movie', { query, page });
-      return {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
-      };
+      return jsonResult(data);
     }
 
     if (name === "get_movie_details") {
       const movieId = Number(args.movie_id);
       const data = await fetchFromTMDB(`/movie/${movieId}`);
-      return {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
-      };
+      return jsonResult(data);
     }
 
     if (name === "get_movie_recommendations") {
       const movieId = Number(args.movie_id);
-      const page = args.page ? Number(args.page) : 1;
+      const page = parsePage(args.page);
       const data = await fetchFromTMDB(`/movie/${movieId}/recommendations`, { page });
-      return {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
-      };
+      return jsonResult(data);
     }
 
     if (name === "get_trending_movies") {
       const timeWindow = args.time_window === "week" ? "week" : "day";
       console.log(`Fetching trending movies for ${timeWindow}`);
       const data = await fetchFromTMDB(`/trending/movie/${timeWindow}`);
-      return {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
-      };
+      return jsonResult(data);
     }
 
     if (name === "get_list_details") {
       const listId = String(args.list_id);
       const data = await fetchFromTMDB(`/list/${listId}`);
-      return {
-        content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
-      };
+      return jsonResult(data);
     }
 
     throw new Error(`Tool not found: ${name}`);
   } catch (err) {
     console.error(`Error in tool execution (${name}):`, err);
-    return {
-      isError: true,
-      content: [{ type: "text", text: String((err as Error).message || err) }]
-    };
+    return errorResult(err);
   }
 });
 

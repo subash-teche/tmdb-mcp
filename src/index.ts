@@ -14,6 +14,16 @@ const BASE_URL = 'https://api.themoviedb.org/3';
 // Map to track active client sessions
 const transports = new Map<string, SSEServerTransport>();
 
+// Surface async failures instead of letting them disappear silently.
+process.on("unhandledRejection", (reason) => {
+  console.error("Unhandled promise rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("Uncaught exception:", err);
+  process.exit(1);
+});
+
 // Initialize the MCP Server
 const server = new Server({
   name: "tmdb-mcp-server",
@@ -34,17 +44,47 @@ async function fetchFromTMDB(endpoint: string, params: Record<string, string | n
     }
   }
 
-  const res = await fetch(url.toString(), {
-    headers: {
-      'Accept': 'application/json'
-    }
-  });
+  let res: Response;
+  try {
+    res = await fetch(url.toString(), {
+      headers: {
+        'Accept': 'application/json'
+      }
+    });
+  } catch (err) {
+    // Network-level failures (DNS, connection refused, timeouts) never reach
+    // TMDB, so surface them explicitly rather than letting a bare TypeError
+    // bubble up with no context.
+    throw new Error(
+      `TMDB API request to ${endpoint} failed: ${(err as Error).message || String(err)}`,
+      { cause: err }
+    );
+  }
+
+  const rawBody = await res.text();
 
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`TMDB API HTTP error ${res.status}: ${errText || res.statusText}`);
+    // TMDB error responses carry a JSON `status_message`; prefer it when present.
+    let message = rawBody || res.statusText;
+    try {
+      const parsed = JSON.parse(rawBody);
+      if (parsed && typeof parsed.status_message === 'string') {
+        message = parsed.status_message;
+      }
+    } catch {
+      // Body was not JSON; fall back to the raw text captured above.
+    }
+    throw new Error(`TMDB API HTTP error ${res.status} for ${endpoint}: ${message}`);
   }
-  return res.json();
+
+  try {
+    return JSON.parse(rawBody);
+  } catch (err) {
+    throw new Error(
+      `TMDB API returned invalid JSON for ${endpoint}: ${(err as Error).message || String(err)}`,
+      { cause: err }
+    );
+  }
 }
 
 // 1. Declare tools capability
@@ -115,7 +155,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const args = (request.params.arguments || {}) as any;
   const { name } = request.params;
-  console.log(`Executing tool: ${name} with args:`, args);
+  console.error(`Executing tool: ${name} with args:`, args);
 
   try {
     if (name === "search_movies") {
@@ -146,7 +186,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
     if (name === "get_trending_movies") {
       const timeWindow = args.time_window === "week" ? "week" : "day";
-      console.log(`Fetching trending movies for ${timeWindow}`);
+      console.error(`Fetching trending movies for ${timeWindow}`);
       const data = await fetchFromTMDB(`/trending/movie/${timeWindow}`);
       return {
         content: [{ type: "text", text: JSON.stringify(data, null, 2) }]
@@ -176,43 +216,76 @@ const useSSE = process.argv.includes('--sse') || process.env.TRANSPORT === 'sse'
 if (useSSE) {
   // SSE endpoint to accept new connections
   app.get("/sse", async (req, res) => {
-    console.log("New client connection request on /sse");
+    console.error("New client connection request on /sse");
     const transport = new SSEServerTransport("/messages", res);
 
     const sessionId = transport.sessionId;
     transports.set(sessionId, transport);
-    console.log(`Session created: ${sessionId}. Total sessions: ${transports.size}`);
+    console.error(`Session created: ${sessionId}. Total sessions: ${transports.size}`);
 
     res.on("close", () => {
       transports.delete(sessionId);
-      console.log(`Session closed: ${sessionId}. Total sessions: ${transports.size}`);
+      console.error(`Session closed: ${sessionId}. Total sessions: ${transports.size}`);
     });
 
-    await server.connect(transport);
+    try {
+      await server.connect(transport);
+    } catch (err) {
+      // Without this the rejection is swallowed, leaving a dangling session
+      // entry and a client that hangs waiting on a connection that never opened.
+      console.error(`Failed to establish SSE session ${sessionId}:`, err);
+      transports.delete(sessionId);
+      if (!res.headersSent) {
+        res.status(500).send("Failed to establish SSE connection");
+      } else {
+        res.end();
+      }
+    }
   });
 
   // Endpoint to receive client messages for a session
   app.post("/messages", async (req, res) => {
     const sessionId = req.query.sessionId as string;
-    console.log(`Incoming message for session: ${sessionId}`);
+    console.error(`Incoming message for session: ${sessionId}`);
     const transport = transports.get(sessionId);
 
-    if (transport) {
-      await transport.handlePostMessage(req, res);
-    } else {
+    if (!transport) {
       res.status(404).send("Session not found");
+      return;
+    }
+
+    try {
+      await transport.handlePostMessage(req, res);
+    } catch (err) {
+      // Express 4 does not catch rejected async handlers, so an unhandled error
+      // here would leave the client waiting forever with no response.
+      console.error(`Failed to handle message for session ${sessionId}:`, err);
+      if (!res.headersSent) {
+        res.status(500).send("Failed to handle message");
+      }
     }
   });
 
   const PORT = Number(process.env.PORT || 3015);
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`TMDB MCP SSE Server running on http://localhost:${PORT}`);
-    console.log(`SSE connection endpoint: http://localhost:${PORT}/sse`);
-    console.log(`Messages receiver: http://localhost:${PORT}/messages`);
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.error(`TMDB MCP SSE Server running on http://localhost:${PORT}`);
+    console.error(`SSE connection endpoint: http://localhost:${PORT}/sse`);
+    console.error(`Messages receiver: http://localhost:${PORT}/messages`);
+  });
+
+  httpServer.on("error", (err) => {
+    // e.g. EADDRINUSE would otherwise crash silently without explanation.
+    console.error(`Failed to start SSE server on port ${PORT}:`, err);
+    process.exit(1);
   });
 } else {
   // Connect using StdioServerTransport directly to stdin/stdout
   const transport = new StdioServerTransport();
-  await server.connect(transport);
-  console.error("TMDB MCP Stdio Server running");
+  try {
+    await server.connect(transport);
+    console.error("TMDB MCP Stdio Server running");
+  } catch (err) {
+    console.error("Failed to start TMDB MCP Stdio Server:", err);
+    process.exit(1);
+  }
 }
